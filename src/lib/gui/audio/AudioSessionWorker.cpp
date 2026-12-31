@@ -71,15 +71,19 @@ AudioSessionWorker::AudioSessionWorker(preview::SessionOptions options, bool loc
     throw std::runtime_error("音频仍在后台清理，稍后重试");
   try {
     std::thread([state, lease, ownedOptions = std::move(ownedOptions)]() mutable {
-      std::string failure;
+      std::string failure, failureReason;
       try {
-        preview::runSession(*ownedOptions, state->stop, [state](const preview::SessionEvent &event) {
+        preview::runSession(*ownedOptions, state->stop, [state, &failureReason](const preview::SessionEvent &event) {
           std::lock_guard lock(state->mutex);
           // 日志同样有界，且只由界面线程输出；后台清理不会在应用退出时访问已析构的 Qt Logger。
           // 正常每秒统计不入日志；禁止记录密钥、nonce 或完整控制消息。
+          // 媒体层一次退出可连续发出 peer-stop 和通用停止。由控件按会话统一记录一次，
+          // 同时保留 CLI 原有输出。失败只向对端转发程序定义的原因码，不发送异常正文。
+          if (event.state == preview::SessionState::Failed)
+            failureReason = event.reason;
           if (event.state == preview::SessionState::Failed || event.state == preview::SessionState::Diagnostic ||
               event.state == preview::SessionState::Recovering || event.state == preview::SessionState::Recovered ||
-              event.state == preview::SessionState::Renewing || event.state == preview::SessionState::Stopped) {
+              event.state == preview::SessionState::Renewing) {
             if (state->pending.logs.size() == 8)
               state->pending.logs.erase(state->pending.logs.begin());
             state->pending.logs.push_back(event);
@@ -104,6 +108,7 @@ AudioSessionWorker::AudioSessionWorker(preview::SessionOptions options, bool loc
       std::lock_guard lock(state->mutex);
       // 失败原因与完成标志一起发布，防止界面提前消费原因，最终误显示成正常停止。
       state->pending.failure = std::move(failure);
+      state->pending.failureReason = std::move(failureReason);
       state->pending.finished = true;
     }).detach();
   } catch (...) {

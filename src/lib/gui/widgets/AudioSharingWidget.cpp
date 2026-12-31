@@ -15,6 +15,7 @@
 #include <QHostAddress>
 #include <QLabel>
 #include <QPushButton>
+#include <QRegularExpression>
 #include <QTimer>
 #include <QUuid>
 #include <QVBoxLayout>
@@ -119,6 +120,7 @@ AudioSharingWidget::AudioSharingWidget(QWidget *parent)
   connect(m_listen, &QCheckBox::toggled, this, [this](bool enabled) {
     Settings::setValue(Settings::Gui::AudioListen, enabled);
     Settings::save();
+    resetRetry();
     m_senderPaused = false;
     stopSession();
     advertise();
@@ -126,7 +128,8 @@ AudioSharingWidget::AudioSharingWidget(QWidget *parent)
   });
   connect(m_stop, &QPushButton::clicked, this, [this] {
     m_senderPaused = true;
-    stopSession();
+    resetRetry();
+    stopSession(true, "sender-paused");
     advertise();
     m_status->setText(QStringLiteral("已停止共享本机声音 · 键鼠保持连接"));
   });
@@ -142,6 +145,8 @@ AudioSharingWidget::AudioSharingWidget(QWidget *parent)
     m_peerNames.remove(peer);
     m_remoteListen.remove(peer);
     m_remoteAvailable.remove(peer);
+    if (m_retryPeer == peer)
+      resetRetry();
     m_remoteRecovery.remove(peer);
     if (m_pendingOffer && m_pendingOffer->peer == peer)
       m_pendingOffer.reset();
@@ -241,6 +246,11 @@ void AudioSharingWidget::reconcile()
     }
   if (peers.isEmpty())
     return;
+  if (peers.size() == 1 && m_listen->isChecked() && m_remoteAvailable.contains(peers.first()) &&
+      !m_remoteAvailable.value(peers.first())) {
+    m_status->setText(QStringLiteral("对方已暂停音频共享 · 键鼠保持连接"));
+    return;
+  }
   m_status->setText(
       m_listen->isChecked() ? QStringLiteral("已配对 · 等待对方音频就绪")
                             : QStringLiteral("已配对 · 在插耳机的电脑打开收听开关即可")
@@ -252,11 +262,15 @@ void AudioSharingWidget::handleMessage(const QString &peer, const QJsonObject &m
   if (type == "state") {
     if (!message.value("listen").isBool() || !message.value("available").isBool())
       return;
+    // 新旧版本都会通告可用状态。只有真实意图变化才解除退避，重复广播不能触发重试风暴。
+    if (peer == m_retryPeer && (m_remoteAvailable.value(peer) != message.value("available").toBool() ||
+                                m_remoteListen.value(peer) != message.value("listen").toBool()))
+      resetRetry();
     m_remoteListen[peer] = message.value("listen").toBool();
     m_remoteAvailable[peer] = message.value("available").toBool();
     m_remoteRecovery[peer] = message.value("recovery").toBool(false);
     if (m_activePeer == peer && m_running && !(m_receive ? shouldReceive(peer) : shouldSend(peer)))
-      stopSession();
+      stopSession(false, "peer-state-changed");
     reconcile();
     return;
   }
@@ -292,8 +306,28 @@ void AudioSharingWidget::handleMessage(const QString &peer, const QJsonObject &m
   if (type == "stop") {
     if (m_pendingOffer && peer == m_pendingOffer->peer && session == m_pendingOffer->session)
       m_pendingOffer.reset();
-    if (peer == m_activePeer && session == m_session)
+    // TLS 与 UDP 到达顺序不固定。晚来的原因只补充最近一次中断，不能停止新会话或重复退避。
+    const bool active = peer == m_activePeer && session == m_session;
+    if (!active && (peer != m_retryPeer || session != m_recentSession))
+      return;
+    auto reason = message.value("reason").toString();
+    // 只允许短原因码进入日志，拒绝对端提供的任意文本和换行。
+    static const QRegularExpression code(QStringLiteral("\\A[a-z0-9-]{1,64}\\z"));
+    if (!code.match(reason).hasMatch())
+      reason = QStringLiteral("peer-stop");
+    m_recentSession.clear();
+    if (reason == "sender-paused" || reason == "user-stop" || reason == "renewing") {
+      // 仅明确的发送端暂停会关闭接收资格，直到下一次 available=true。普通角色切换由 state 协调。
+      if (reason == "sender-paused")
+        m_remoteAvailable[peer] = false;
+      resetRetry();
+      if (active)
+        stopSession(false, reason.toLatin1().constData());
+      return;
+    }
+    if (active)
       stopSession(false, "peer-stop");
+    reportInterruption(reason == "peer-stop" ? reason : QStringLiteral("peer-") + reason);
     return;
   }
   if (type == "offer" && shouldSend(peer) && !m_running) {
@@ -318,9 +352,11 @@ void AudioSharingWidget::stopSession(bool inform, const char *reason)
   m_pendingOffer.reset();
   if (!m_running)
     return;
-  qInfo("audio-session role=%s reason=%s", m_receive ? "receiver" : "sender", reason);
-  if (inform)
-    m_control->send(m_activePeer, {{"type", "stop"}, {"session", m_session}});
+  const bool interrupted = QLatin1StringView(reason) == "peer-stop";
+  if (!interrupted)
+    qInfo("audio-session role=%s reason=%s", m_receive ? "receiver" : "sender", reason);
+  // 先撤销当前会话，再发停止消息，避免发送失败同步断开时重入停止路径。
+  const auto peer = m_activePeer, session = m_session;
   m_worker->requestStop();
   m_recovery.reset();
   m_running = false;
@@ -329,7 +365,36 @@ void AudioSharingWidget::stopSession(bool inform, const char *reason)
   m_stop->setVisible(false);
   m_localPlayback->setVisible(false);
   // 停止后仍保留唯一任务句柄，直到清理完成；频繁切换开关不能叠加声卡和守护进程。
-  m_nextStartMs = m_retryClock.elapsed() + 2000;
+  m_nextStartMs = m_retryClock.elapsed() + (interrupted ? retryDelay() : 2000);
+  if (inform)
+    m_control->send(peer, {{"type", "stop"}, {"session", session}, {"reason", QString::fromLatin1(reason)}});
+}
+
+// 失败次数按会话计算，同一会话的媒体停止和控制停止只递增一次。
+int AudioSharingWidget::retryDelay()
+{
+  constexpr int delays[] = {2000, 5000, 10000, 30000};
+  const int delay = delays[m_retryStep];
+  m_retryStep = std::min(3, m_retryStep + 1);
+  return delay;
+}
+
+void AudioSharingWidget::resetRetry()
+{
+  m_retryStep = 0;
+  m_lastReason.clear();
+  m_recentSession.clear();
+  // 用户重新开启或对方恢复可用时，保留最短清理间隔，不必等待旧的长退避。
+  m_nextStartMs = std::min(m_nextStartMs, m_retryClock.elapsed() + 2000);
+}
+
+void AudioSharingWidget::reportInterruption(const QString &reason, const QString &detail)
+{
+  if (m_lastReason != reason) {
+    m_lastReason = reason;
+    qWarning().noquote() << "audio-session reason=" + reason << detail;
+  }
+  m_status->setText(detail.isEmpty() ? QStringLiteral("对方音频暂时中断，正在自动重试") : detail);
 }
 
 // 所有入口共用门槛：定时检查、远端 offer、状态变化都不能绕过清理屏障及两秒限频。
@@ -345,6 +410,11 @@ void AudioSharingWidget::startSession(
   if (!canStartSession())
     return;
   m_nextStartMs = m_retryClock.elapsed() + 2000;
+  if (peer != m_retryPeer)
+    resetRetry();
+  m_retryPeer = peer;
+  m_recentSession.clear();
+  m_mediaClock.invalidate();
   m_activePeer = peer;
   m_session = session;
   m_receive = receive;
@@ -375,7 +445,9 @@ void AudioSharingWidget::startSession(
     m_stop->setVisible(false);
     m_localPlayback->setVisible(false);
     m_status->setText(QStringLiteral("音频暂不可用，正在自动重试"));
-    QTimer::singleShot(2000, this, [this] { reconcile(); });
+    const int delay = retryDelay();
+    m_nextStartMs = m_retryClock.elapsed() + delay;
+    QTimer::singleShot(delay, this, [this] { reconcile(); });
   }
   // std::move 不会清空数组型密钥；启动成功及异常路径均清除当前栈上的邀请副本。
   if (options.invitation)
@@ -389,11 +461,9 @@ void AudioSharingWidget::pollSession()
     return;
   auto update = m_worker->takeUpdate();
   // 日志不依赖会话仍处于运行态，主动停止后的最终诊断也可以输出；数量固定上限为八。
+  // 保留工作线程的原始故障事件供诊断。界面只在完成时按原因输出一次，避免重复提示。
   for (const auto &event : update.logs) {
-    if (event.state == preview::SessionState::Failed)
-      qWarning().noquote() << "audio-session reason=" + QString::fromStdString(event.reason)
-                           << QString::fromStdString(event.message);
-    else
+    if (event.state != preview::SessionState::Failed)
       qInfo().noquote() << QString::fromStdString(event.message);
   }
   if (!m_running) {
@@ -436,6 +506,15 @@ void AudioSharingWidget::pollSession()
   }
   if (update.status) {
     const auto state = update.status->state;
+    // 首次握手和退出统计也标为 Connected，不能据此清零。要求有媒体且持续至少十秒。
+    if (state == preview::SessionState::Recovering)
+      m_mediaClock.invalidate();
+    else if (!update.finished && state == preview::SessionState::Connected && update.status->packets) {
+      if (!m_mediaClock.isValid())
+        m_mediaClock.start();
+      else if (m_mediaClock.elapsed() >= 10000 && m_retryStep)
+        resetRetry();
+    }
     if (state == preview::SessionState::Recovering)
       m_status->setText(QStringLiteral("声音暂时中断，正在恢复…"));
     else if (state == preview::SessionState::WaitingForMedia)
@@ -449,10 +528,10 @@ void AudioSharingWidget::pollSession()
   }
   if (!update.finished)
     return;
-  // 完成标志在后台资源全部释放后才发布；普通失败等待两秒，正常换密钥可立即重建音频。
+  // 完成标志在后台资源全部释放后才发布；连续异常递增等待，正常换密钥可立即重建音频。
   const auto peer = m_activePeer, session = m_session;
   const bool renewing = update.renewing && update.failure.empty();
-  const auto delay = renewing ? 0 : 2000;
+  const auto delay = renewing ? 0 : retryDelay();
   // 先设置重试门槛再发送 STOP，防止同步断开信号中的 reconcile 越过冷却期。
   m_nextStartMs = m_retryClock.elapsed() + delay;
   m_worker.reset();
@@ -463,12 +542,24 @@ void AudioSharingWidget::pollSession()
   m_localPlayback->setVisible(false);
   m_activePeer.clear();
   m_session.clear();
-  m_status->setText(
-      renewing                 ? QStringLiteral("正在更新音频连接…")
-      : update.failure.empty() ? QStringLiteral("音频已停止 · 键鼠保持连接")
-                               : QStringLiteral("%1 · 正在自动重试").arg(QString::fromStdString(update.failure))
-  );
   QTimer::singleShot(delay, this, [this] { reconcile(); });
-  // 最后才发送；同步断开信号可能协调另一对端，旧会话不能覆盖随后创建的新会话状态。
-  m_control->send(peer, {{"type", "stop"}, {"session", session}});
+  if (!renewing && update.failure.empty()) {
+    // 媒体 STOP 不携带意图。等待控制通道补充原因，兼容只发 UDP 的旧版本，不回送无意义的停止。
+    m_recentSession = session;
+    m_status->setText(QStringLiteral("等待对方音频恢复…"));
+    QTimer::singleShot(500, this, [this, session] {
+      if (m_recentSession == session)
+        reportInterruption(QStringLiteral("peer-stop"));
+    });
+    return;
+  }
+  const auto reason = renewing ? QStringLiteral("renewing")
+                              : update.failureReason.empty() ? QStringLiteral("session-exception")
+                                                             : QString::fromStdString(update.failureReason);
+  if (renewing)
+    m_status->setText(QStringLiteral("正在更新音频连接…"));
+  else
+    reportInterruption(reason, QString::fromStdString(update.failure));
+  // 只传程序原因码，旧版仍能按原 stop 消息处理。
+  m_control->send(peer, {{"type", "stop"}, {"session", session}, {"reason", reason}});
 }

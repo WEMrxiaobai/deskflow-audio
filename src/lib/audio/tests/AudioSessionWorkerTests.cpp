@@ -97,6 +97,9 @@ void runSession(const SessionOptions &options, std::atomic<bool> &stop, const Se
     for (int i = 0; i < 100; ++i)
       observer({SessionState::Diagnostic, "synthetic diagnostic", static_cast<std::uint64_t>(i)});
   }
+  // 同一退出的两条媒体事件不能穿透到 GUI 日志，否则控制通道还会重复提示一次。
+  observer({SessionState::Stopped, "audio-session reason=peer-stop"});
+  observer({SessionState::Stopped, "音频共享已停止。"});
   ++fixture.cleaned;
   if (fixture.fail)
     throw std::runtime_error("synthetic audio failure");
@@ -122,6 +125,34 @@ public:
   static bool running(const AudioSharingWidget &widget)
   {
     return widget.m_running;
+  }
+  // 模拟两种通道先后到达，手工推进冷却门槛，避免依赖真实网络和几十秒的睡眠。
+  static void checkStops(AudioSharingWidget &widget)
+  {
+    const QString peer = QStringLiteral("test-peer"), session(32, 'a');
+    const auto stop = [&](const QString &id, const QString &reason) {
+      widget.handleMessage(peer, {{"type", "stop"}, {"session", id}, {"reason", reason}});
+    };
+    for (const int expected : {2000, 5000, 10000, 30000, 30000})
+      check(widget.retryDelay() == expected, "unexpected audio retry delay");
+    widget.resetRetry();
+    widget.m_retryPeer = peer;
+    widget.m_recentSession = session;
+    widget.retryDelay();
+    stop(QString(32, 'x'), "sender-paused");
+    check(widget.m_recentSession == session, "stale stop affected another session");
+    stop(session, "audio-device-unavailable");
+    check(widget.m_retryStep == 1 && widget.m_lastReason == "peer-audio-device-unavailable",
+          "late TLS reason lost or counted twice");
+    stop(session, "sender-paused");
+    check(widget.m_retryStep == 1, "duplicate stop changed backoff");
+    widget.m_recentSession = session;
+    widget.m_remoteAvailable[peer] = true;
+    stop(session, "sender-paused");
+    check(!widget.m_remoteAvailable.value(peer) && !widget.m_retryStep, "explicit pause retried");
+    widget.m_recentSession = session;
+    stop(session, {});
+    check(widget.m_lastReason == "peer-stop", "legacy stop misclassified as manual");
   }
   static bool pending(const AudioSharingWidget &widget)
   {
@@ -334,6 +365,8 @@ void exerciseRetryAndMailbox()
         if (update.status)
           lastPackets = update.status->packets;
         check(update.logs.size() <= 8, "diagnostic mailbox exceeded capacity");
+        for (const auto &event : update.logs)
+          check(event.state != preview::SessionState::Stopped, "duplicate stop reached GUI logs");
         if (!update.logs.empty())
           lastDiagnostic = update.logs.back().packets;
         overridden |= update.playbackOverridden;
@@ -378,6 +411,10 @@ int main(int argc, char **argv)
   } cleanup{config.fileName()};
   try {
     check(Settings::settingsFile() == config.fileName(), "settings escaped isolated fixture");
+    {
+      AudioSharingWidget widget;
+      AudioSharingWidgetTestAccess::checkStops(widget);
+    }
     exerciseWidget();
     exerciseRetryAndMailbox();
     check(argc == 2, "pass the openssl executable as the first argument");

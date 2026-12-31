@@ -23,6 +23,8 @@ public:
     bool finished = false;
     bool renewing = false;
     std::string failure;
+    // 原因码与最终结果一起交付，避免中途轮询吞掉异常或换密钥标志。
+    std::string failureReason;
 
     // 邀请只在内存中短暂转交；包括界面已停止而丢弃更新的路径，都必须擦除密钥副本。
     ~Update();
