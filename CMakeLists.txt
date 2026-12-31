@@ -42,14 +42,19 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-# Fallback for when git can not be found
-set(DESKFLOW_VERSION_MAJOR 1)
-set(DESKFLOW_VERSION_MINOR 27)
-set(DESKFLOW_VERSION_PATCH 0)
+# 桌面端、共享进程、守护服务和 MSI 共用发行版本，旧的上游标签不能覆盖本项目版本。
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/VERSION")
+file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" DESKFLOW_RELEASE)
+if(NOT DESKFLOW_RELEASE MATCHES "^([0-9]+)\\.([0-9]+)\\.([0-9]+)$")
+  message(FATAL_ERROR "VERSION must contain major.minor.patch")
+endif()
+set(DESKFLOW_VERSION_MAJOR "${CMAKE_MATCH_1}")
+set(DESKFLOW_VERSION_MINOR "${CMAKE_MATCH_2}")
+set(DESKFLOW_VERSION_PATCH "${CMAKE_MATCH_3}")
 set(DESKFLOW_VERSION_TWEAK 0)
 
-# Get the version from git if it's a git repository
-if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/.git)
+# 保留提交号用于 IPC 兼容检查和诊断，源码包无 Git 元数据时仍使用相同发行版本。
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.git")
   find_package(Git)
   if(GIT_FOUND)
     execute_process(
@@ -58,29 +63,6 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/.git)
       OUTPUT_VARIABLE GIT_SHA_SHORT
       ERROR_QUIET OUTPUT_STRIP_TRAILING_WHITESPACE
     )
-    execute_process(
-      COMMAND ${GIT_EXECUTABLE} describe --long --match v* --always
-      WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-      OUTPUT_VARIABLE GITREV
-      ERROR_QUIET OUTPUT_STRIP_TRAILING_WHITESPACE
-    )
-    string(FIND "${GITREV}" "v" isRev)
-    if(NOT ${isRev} EQUAL -1)
-      string(REGEX MATCH [0-9]+ MAJOR ${GITREV})
-      string(REGEX MATCH \\.[0-9]+ MINOR ${GITREV})
-      string(REPLACE "." "" MINOR "${MINOR}")
-      string(REGEX MATCH [0-9]+\- PATCH ${GITREV})
-      string(REPLACE "-" "" PATCH "${PATCH}")
-      string(REGEX MATCH \-[0-9]+\- TWEAK ${GITREV})
-      string(REPLACE "-" "" TWEAK "${TWEAK}")
-      set(DESKFLOW_VERSION_MAJOR ${MAJOR})
-      set(DESKFLOW_VERSION_MINOR ${MINOR})
-      set(DESKFLOW_VERSION_PATCH ${PATCH})
-      set(DESKFLOW_VERSION_TWEAK ${TWEAK})
-    else()
-      set(DESKFLOW_VERSION_TWEAK "9999")
-    endif()
-    unset(GITREV)
   endif()
 endif()
 

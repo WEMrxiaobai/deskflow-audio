@@ -14,6 +14,8 @@ Example (run from any directory):
 from __future__ import annotations
 
 import argparse
+import ctypes
+import struct
 import hashlib
 import subprocess
 import shutil
@@ -28,7 +30,8 @@ WIX = "http://schemas.microsoft.com/wix/2006/wi"
 UTIL = "http://schemas.microsoft.com/wix/UtilExtension"
 FIREWALL = "http://schemas.microsoft.com/wix/FirewallExtension"
 UPGRADE_CODE = "027D1C8A-E7A5-4754-BB93-B2D45BFDBDC8"
-VERSION = "1.27.6"  # Packaging-only: separate corresponding source from runtime MSI.
+# 与 CMake 使用同一个三段式发行版本，避免安装包与应用内版本不一致。
+VERSION = (ROOT / "VERSION").read_text(encoding="ascii").strip()
 for prefix, namespace in [("", WIX), ("util", UTIL), ("firewall", FIREWALL)]:
     ET.register_namespace(prefix, namespace)
 
@@ -101,6 +104,36 @@ def add_startup_cleanup(product, dll: Path) -> None:
         element(sequence, "Custom", Action=action, Before="InstallFinalize", text=condition)
 
 
+def validate_crt(payload: dict[str, Path]) -> None:
+    # 服务进程在连接 SCM 前检查运行库。必须检查 --crt 覆盖后的实际文件，
+    # 否则旧 DLL 可能在服务会话里触发不可见的错误弹窗，导致启动超时。
+    for required in ("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll"):
+        if required not in payload:
+            raise ValueError("Missing app-local runtime: " + required + "; supply --crt")
+    version = ctypes.WinDLL("version")
+    for name, path in payload.items():
+        if not name.lower().startswith(("vcruntime140", "msvcp140", "concrt140", "vccorlib140")):
+            continue
+        # 目录名不能保证架构正确，直接读取 PE 文件头中的机器类型。
+        with path.open("rb") as stream:
+            stream.seek(0x3C)
+            stream.seek(struct.unpack("<I", stream.read(4))[0])
+            if stream.read(6) != b"PE\x00\x00\x64\x86":
+                raise ValueError(f"{path}: expected AMD64 CRT")
+        size = version.GetFileVersionInfoSizeW(str(path), None)
+        data = ctypes.create_string_buffer(size)
+        info = ctypes.POINTER(ctypes.c_uint32)()
+        length = ctypes.c_uint()
+        # 从 VS_FIXEDFILEINFO 读取数字版本，避免本地化文本及字符串比较误判。
+        if not (size and version.GetFileVersionInfoW(str(path), 0, size, data)
+                and version.VerQueryValueW(data, "\\", ctypes.byref(info), ctypes.byref(length))
+                and length.value >= 16 and info[0] == 0xFEEF04BD):
+            raise ValueError(f"{path}: invalid CRT version resource")
+        major, minor = divmod(info[2], 65536)
+        if major < 14 or minor < 43:
+            raise ValueError(f"{path}: CRT {major}.{minor} below daemon minimum 14.43")
+
+
 def validate_stage(stage: Path) -> None:
     required = [
         "deskflow.exe", "deskflow-core.exe", "deskflow-daemon.exe", "deskflow-audio-mute-watchdog.exe",
@@ -144,9 +177,7 @@ def build(args) -> Path:
             raise ValueError("--crt must be the redistributable x64 CRT directory")
         for dll in crt.glob("*.dll"):
             payload[dll.name] = dll
-    for required in ["vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll"]:
-        if required not in payload:
-            raise ValueError("Missing app-local runtime: " + required + "; supply --crt")
+    validate_crt(payload)
     for path in (ROOT / "docs/dev/audio-licenses").iterdir():
         if path.is_file():
             payload["docs/audio-licenses/" + path.name] = path

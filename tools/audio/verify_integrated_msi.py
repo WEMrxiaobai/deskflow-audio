@@ -1,5 +1,6 @@
 """Read a complete Deskflow MSI's actual database without installing it."""
 from pathlib import Path
+from build_integrated_installer import validate_crt
 import argparse,ctypes,json,hashlib,xml.etree.ElementTree as E
 from ctypes import wintypes as W
 p=argparse.ArgumentParser();p.add_argument('msi',type=Path);p.add_argument('--stage',type=Path,required=True);args=p.parse_args()
@@ -122,7 +123,11 @@ if tuple(map(int,properties['ProductVersion'].split('.'))) >= (1,27,4):
     assert (layout/'docs/CorrespondingSource.txt').is_file()
 print('All staged EXE/DLL/translation bytes verified; licenses retained.')
 env={key.upper():value for key,value in os.environ.items()};env['PATH']=env['SYSTEMROOT']+'\\System32;'+env['SYSTEMROOT'];env.pop('QT_PLUGIN_PATH',None)
-for name in ['deskflow.exe','deskflow-core.exe']:
+# 从成品 CAB 校验随包运行库，并实际执行 daemon 的启动前检查。
+controls = [row for row in rows('ServiceControl') if row[1] == 'Deskflow']
+assert len(controls) == 1 and controls[0][4] == '0', controls
+validate_crt({path.name: path for path in layout.glob('*.dll')})
+for name in ['deskflow.exe','deskflow-core.exe','deskflow-daemon.exe']:
     result=subprocess.run([str(layout/name),'--version'],cwd=layout,env=env,check=True,timeout=20)
     print('Clean-path startup passed:',name)
 print('Full CAB layout:',layout)
