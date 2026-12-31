@@ -266,8 +266,10 @@ def build(args) -> Path:
                               ErrorControl="normal", Start="auto", Type="ownProcess", Account="LocalSystem")
             element(service, "ServiceConfig", namespace=UTIL, ResetPeriodInDays="1", RestartServiceDelayInSeconds="1",
                     FirstFailureActionType="restart", SecondFailureActionType="restart", ThirdFailureActionType="none")
+            # Do not make MSI wait synchronously for the daemon. The daemon can
+            # remain in start-pending while it initializes its watchdog/core.
             element(component, "ServiceControl", Id="DeskflowServiceControl", Name="Deskflow", Remove="uninstall",
-                    Start="install", Stop="both", Wait="yes")
+                    Start="install", Stop="both", Wait="no")
         if relative in ["deskflow-core.exe", "deskflow.exe"]:
             is_core = relative == "deskflow-core.exe"
             attributes = dict(Id="DeskflowCorePrivateTcp" if is_core else "DeskflowAudioPrivateUdp",

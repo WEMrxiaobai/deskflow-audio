@@ -60,9 +60,16 @@ int ArchDaemonWindows::daemonize(DaemonFunc const &func)
   // save daemon function
   m_daemonFunc = func;
 
+  // Keep the service name storage alive for the entire dispatcher call. Using
+  // QString(...).toStdWString().c_str() directly here leaves lpServiceName
+  // pointing at a destroyed temporary before StartServiceCtrlDispatcher uses
+  // it. That can make RegisterServiceCtrlHandler fail and leave the service in
+  // START_PENDING until the SCM timeout expires.
+  const std::wstring serviceName = QString(kAppName).toStdWString();
+
   // construct the service entry
   SERVICE_TABLE_ENTRY entry[2];
-  entry[0].lpServiceName = const_cast<wchar_t *>(QString(kAppName).toStdWString().c_str());
+  entry[0].lpServiceName = const_cast<wchar_t *>(serviceName.c_str());
   entry[0].lpServiceProc = &ArchDaemonWindows::serviceMainEntry;
   entry[1].lpServiceName = nullptr;
   entry[1].lpServiceProc = nullptr;
