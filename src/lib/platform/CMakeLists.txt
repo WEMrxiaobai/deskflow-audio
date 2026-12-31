@@ -34,6 +34,8 @@ endif()
 if(WIN32)
   set(PLATFORM_SOURCES
     IMSWindowsClipboardFacade.h
+    MSWindowsFileClipboard.cpp
+    MSWindowsFileClipboard.h
     MSWindowsClipboard.cpp
     MSWindowsClipboard.h
     MSWindowsClipboardAnyTextConverter.cpp

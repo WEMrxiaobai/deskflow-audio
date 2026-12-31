@@ -215,6 +215,22 @@ bool Server::setConfig(const ServerConfig &config)
 
   // cut over
   processOptions();
+  // 运行中关闭共享或把大小设为零时立即撤销已发布的文件，重启共享不能重放旧快照。
+  if (!m_enableClipboard || !m_maximumClipboardSize) {
+    for (auto &[name, peer] : m_clients) {
+      peer->cancelClipboardFiles();
+      for (ClipboardID id = 0; id < kClipboardEnd; ++id) {
+        peer->setClipboardDirty(id, false);
+      }
+    }
+    for (auto &item : m_clipboards) {
+      item.m_clipboardData.clear();
+      item.m_clipboardOwner.clear();
+      item.m_clipboard.open(0);
+      item.m_clipboard.empty();
+      item.m_clipboard.close();
+    }
+  }
 
   // add ScrollLock as a hotkey to lock to the computer.  this was a
   // built-in feature in earlier releases and is now supported via
@@ -465,7 +481,11 @@ void Server::switchComputer(BaseClientProxy *dst, int32_t x, int32_t y, bool for
     if (m_active == m_primaryClient && m_enableClipboard) {
       for (ClipboardID id = 0; id < kClipboardEnd; ++id) {
         const ClipboardInfo &clipboard = m_clipboards[id];
-        if (clipboard.m_clipboardOwner == getName(m_primaryClient)) {
+        if (clipboard.m_clipboardOwner == getName(m_primaryClient)
+#if defined(_WIN32)
+            && id == kClipboardClipboard && clipboard.m_clipboardData.size() <= 4
+#endif
+        ) {
           onClipboardChanged(m_primaryClient, id, clipboard.m_clipboardSeqNum);
         }
       }
@@ -483,7 +503,7 @@ void Server::switchComputer(BaseClientProxy *dst, int32_t x, int32_t y, bool for
     }
 #endif
 
-    // cut over
+    m_active->stopFileDelivery();
     m_active = dst;
 
     // increment enter sequence number
@@ -495,11 +515,12 @@ void Server::switchComputer(BaseClientProxy *dst, int32_t x, int32_t y, bool for
     if (m_enableClipboard) {
       // send the clipboard data to new active computer
       for (ClipboardID id = 0; id < kClipboardEnd; ++id) {
-        // Hackity hackity hack
-        if (m_clipboards[id].m_clipboard.marshall().size() > (m_maximumClipboardSize * 1024)) {
+        // 未收到真实内容时不清空目标机剪贴板。切屏只复用已经校验大小的快照。
+        const auto &data = m_clipboards[id].m_clipboardData;
+        if (data.size() <= 4 || data.size() > getMaximumClipboardSizeBytes()) {
           continue;
         }
-        m_active->setClipboard(id, &m_clipboards[id].m_clipboard);
+        m_active->deliverClipboard(id, &m_clipboards[id].m_clipboard, data);
       }
     }
 
@@ -1173,6 +1194,12 @@ void Server::handleClipboardGrabbed(const Event &event, BaseClientProxy *grabber
   }
   const auto *info = static_cast<const IComputer::ClipboardInfo *>(event.getData());
 
+#if defined(_WIN32)
+  // 主机处于后台时的本地复制不应覆盖当前操控设备的剪贴板。
+  if (grabber == m_primaryClient && m_active != m_primaryClient) {
+    return;
+  }
+#endif
   // ignore grab if sequence number is old.  always allow primary
   // computer to grab.
   ClipboardInfo &clipboard = m_clipboards[info->m_id];
@@ -1196,19 +1223,18 @@ void Server::handleClipboardGrabbed(const Event &event, BaseClientProxy *grabber
   }
   clipboard.m_clipboardData = clipboard.m_clipboard.marshall();
 
-  // tell all other computers to take ownership of clipboard.  tell the
-  // grabber that it's clipboard isn't dirty.
-  for (auto index = m_clients.begin(); index != m_clients.end(); ++index) {
-    BaseClientProxy *client = index->second;
-    if (client == grabber) {
-      client->setClipboardDirty(info->m_id, false);
-    } else {
-      client->grabClipboard(info->m_id);
+  // 不向未切入的设备发送抢占消息，避免它们的本地剪贴板被提前清空。
+  for (auto &[name, client] : m_clients) {
+    if (info->m_id == kClipboardClipboard) {
+      client->cancelClipboardFiles();
     }
+    client->setClipboardDirty(info->m_id, client != grabber);
   }
-
-  if (grabber == m_primaryClient && m_active != m_primaryClient) {
-    LOG_DEBUG("clipboard grabbed while active computer was changed, resending clipboard data");
+  if (grabber == m_primaryClient && (m_active != m_primaryClient
+#if defined(_WIN32)
+      || info->m_id == kClipboardClipboard
+#endif
+      )) {
     onClipboardChanged(m_primaryClient, info->m_id, clipboard.m_clipboardSeqNum);
   }
 }
@@ -1437,6 +1463,12 @@ void Server::handleLockCursorToComputerEvent(const Event &event)
   }
 }
 
+bool Server::acceptClipboard(const BaseClientProxy *sender, ClipboardID id, uint32_t seq) const
+{
+  return m_enableClipboard && id < kClipboardEnd && m_maximumClipboardSize &&
+         getName(sender) == m_clipboards[id].m_clipboardOwner && seq >= m_clipboards[id].m_clipboardSeqNum;
+}
+
 void Server::onClipboardChanged(const BaseClientProxy *sender, ClipboardID id, uint32_t seqNum)
 {
   ClipboardInfo &clipboard = m_clipboards[id];
@@ -1447,11 +1479,10 @@ void Server::onClipboardChanged(const BaseClientProxy *sender, ClipboardID id, u
     return;
   }
 
-  // should be the expected client
-  assert(sender == m_clients.find(clipboard.m_clipboardOwner)->second);
-
-  // get data
-  sender->getClipboard(id, &clipboard.m_clipboard);
+  // 传输可能晚于下一次复制完成，不能用上一位所有者的结果覆盖新内容。
+  if (!acceptClipboard(sender, id, seqNum) || !sender->getClipboard(id, &clipboard.m_clipboard)) {
+    return;
+  }
 
   std::string data = clipboard.m_clipboard.marshall();
   if (data.size() > m_maximumClipboardSize * 1024) {
@@ -1467,7 +1498,7 @@ void Server::onClipboardChanged(const BaseClientProxy *sender, ClipboardID id, u
 
   // got new data
   LOG_INFO("computer \"%s\" updated clipboard %d", clipboard.m_clipboardOwner.c_str(), id);
-  clipboard.m_clipboardData = data;
+  clipboard.m_clipboardData = std::move(data);
 
   // tell all clients except the sender that the clipboard is dirty
   for (ClientList::const_iterator index = m_clients.begin(); index != m_clients.end(); ++index) {
@@ -1476,7 +1507,9 @@ void Server::onClipboardChanged(const BaseClientProxy *sender, ClipboardID id, u
   }
 
   // send the new clipboard to the active computer
-  m_active->setClipboard(id, &clipboard.m_clipboard);
+  if (m_active != sender && clipboard.m_clipboardData.size() > 4) {
+    m_active->deliverClipboard(id, &clipboard.m_clipboard, clipboard.m_clipboardData);
+  }
 }
 
 void Server::onScreensaver(bool activated)

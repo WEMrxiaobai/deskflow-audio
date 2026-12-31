@@ -7,6 +7,7 @@
  */
 
 #include "platform/MSWindowsDesks.h"
+#include "deskflow/MotionRate.h"
 
 #include "arch/Arch.h"
 #include "base/IEventQueue.h"
@@ -80,6 +81,7 @@
 #define DESKFLOW_MSG_FAKE_REL_MOVE DESKFLOW_HOOK_LAST_MSG + 11
 // enable; <unused>
 #define DESKFLOW_MSG_FAKE_INPUT DESKFLOW_HOOK_LAST_MSG + 12
+#define DESKFLOW_MSG_ASYNC_MOVE DESKFLOW_HOOK_LAST_MSG + 13
 
 static void send_keyboard_input(WORD wVk, WORD wScan, DWORD dwFlags)
 {
@@ -103,7 +105,11 @@ static void send_mouse_input(DWORD dwFlags, DWORD dx, DWORD dy, DWORD dwData)
   inp.mi.mouseData = dwData;
   inp.mi.time = 0;
   inp.mi.dwExtraInfo = 0;
-  SendInput(1, &inp, sizeof(inp));
+  const auto sent = SendInput(1, &inp, sizeof(inp));
+  if (dwFlags & MOUSEEVENTF_MOVE) {
+    static thread_local deskflow::MotionRate injected;
+    injected.count("injected", sent == 1);
+  }
 }
 
 //
@@ -302,6 +308,16 @@ void MSWindowsDesks::fakeMouseButton(ButtonID button, bool press)
 
 void MSWindowsDesks::fakeMouseMove(int32_t x, int32_t y) const
 {
+  // 只异步投递不携带指针的绝对坐标。按键、点击和桌面切换仍在同一队列中排队，
+  // 积压 16 条后走同步路径，让桌面线程追上，避免无限累积输入延迟。
+  auto *desk = m_activeDesk;
+  if (desk && desk->m_window && desk->m_pendingMoves.load() < 16) {
+    ++desk->m_pendingMoves;
+    if (PostThreadMessage(desk->m_threadID, DESKFLOW_MSG_ASYNC_MOVE, static_cast<WPARAM>(x), static_cast<LPARAM>(y))) {
+      return;
+    }
+    --desk->m_pendingMoves;
+  }
   sendMessage(DESKFLOW_MSG_FAKE_MOVE, static_cast<WPARAM>(x), static_cast<LPARAM>(y));
 }
 
@@ -351,8 +367,11 @@ bool MSWindowsDesks::restoreRelativeCursorPosition(Desk *desk) const
 void MSWindowsDesks::sendMessage(UINT msg, WPARAM wParam, LPARAM lParam) const
 {
   if (m_activeDesk != nullptr && m_activeDesk->m_window != nullptr) {
-    PostThreadMessage(m_activeDesk->m_threadID, msg, wParam, lParam);
-    waitForDesk();
+    if (PostThreadMessage(m_activeDesk->m_threadID, msg, wParam, lParam)) {
+      waitForDesk();
+    } else {
+      LOG_WARN("desktop message failed: %lu", GetLastError());
+    }
   }
 }
 
@@ -458,7 +477,7 @@ void MSWindowsDesks::deskMouseMove(int32_t x, int32_t y) const
   int32_t w = GetSystemMetrics(SM_CXSCREEN);
   int32_t h = GetSystemMetrics(SM_CYSCREEN);
   send_mouse_input(
-      MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, (DWORD)((65535.0f * x) / (w - 1) + 0.5f),
+      MOUSEEVENTF_MOVE | MOUSEEVENTF_MOVE_NOCOALESCE | MOUSEEVENTF_ABSOLUTE, (DWORD)((65535.0f * x) / (w - 1) + 0.5f),
       (DWORD)((65535.0f * y) / (h - 1) + 0.5f), 0
   );
 }
@@ -487,7 +506,7 @@ void MSWindowsDesks::deskMouseRelativeMove(int32_t dx, int32_t dy) const
   }
 
   // move relative to mouse position
-  send_mouse_input(MOUSEEVENTF_MOVE, dx, dy, 0);
+  send_mouse_input(MOUSEEVENTF_MOVE | MOUSEEVENTF_MOVE_NOCOALESCE, dx, dy, 0);
 
   // restore mouse speed & acceleration
   if (accelChanged) {
@@ -733,6 +752,12 @@ void MSWindowsDesks::deskThread(const void *vdesk)
         send_mouse_input((DWORD)msg.wParam, 0, 0, (DWORD)msg.lParam);
       }
       break;
+
+    case DESKFLOW_MSG_ASYNC_MOVE:
+      deskMouseMove(static_cast<int32_t>(msg.wParam), static_cast<int32_t>(msg.lParam));
+      --desk->m_pendingMoves;
+      // 异步移动没有等待方，不能唤醒后续同步消息的等待线程。
+      continue;
 
     case DESKFLOW_MSG_FAKE_MOVE:
       deskMouseMove(static_cast<int32_t>(msg.wParam), static_cast<int32_t>(msg.lParam));

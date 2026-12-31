@@ -63,6 +63,13 @@ public:
   void enter(int32_t xAbs, int32_t yAbs, uint32_t seqNum, KeyModifierMask mask, bool forScreensaver) override = 0;
   bool leave() override = 0;
   void setClipboard(ClipboardID, const IClipboard *) override = 0;
+  // 主机直接写系统剪贴板，网络代理可复用已经序列化的快照。
+  virtual void deliverClipboard(ClipboardID id, const IClipboard *clipboard, const std::string &)
+  {
+    setClipboard(id, clipboard);
+  }
+  virtual void cancelClipboardFiles() {}
+  virtual void stopFileDelivery() {}
   void grabClipboard(ClipboardID) override = 0;
   void setClipboardDirty(ClipboardID, bool) override = 0;
   void keyDown(KeyID, KeyModifierMask, KeyButton, const std::string &) override = 0;

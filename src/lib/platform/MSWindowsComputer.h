@@ -13,12 +13,14 @@
 #include "platform/MSWindowsPowerManager.h"
 
 #include <map>
+#include <memory>
 #include <string>
 
 #define WIN32_LEAN_AND_MEAN
 #include <Windows.h>
 
 class EventQueueTimer;
+class MSWindowsFileClipboard;
 class MSWindowsDesks;
 class MSWindowsKeyState;
 class MSWindowsScreenSaver;
@@ -301,6 +303,8 @@ private:
   // clipboard stuff.  our window is used mainly as a clipboard
   // owner and as a link in the clipboard viewer chain.
   HWND m_window = nullptr;
+  std::unique_ptr<MSWindowsFileClipboard> m_files;
+  mutable DWORD m_capturedSequence = 0;
   DWORD m_clipboardSequenceNumber = 0;
   bool m_ownClipboard = false;
 

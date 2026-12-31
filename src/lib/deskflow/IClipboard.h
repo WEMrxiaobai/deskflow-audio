@@ -51,6 +51,7 @@ public:
     Text,        //!< Text format, UTF-8, newline is LF
     HTML,        //!< HTML format, HTML fragment, UTF-8, newline is LF
     Bitmap,      //!< Bitmap format, BMP 24/32bpp, BI_RGB
+    Files,       //!< Windows 文件名和内容，追加编号以兼容忽略未知格式的旧端。
     TotalFormats //!< The number of clipboard formats supported
   };
 

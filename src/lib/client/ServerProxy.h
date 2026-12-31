@@ -10,6 +10,7 @@
 
 #include "common/Enums.h"
 #include "deskflow/ClipboardChunk.h"
+#include "deskflow/ClipboardFiles.h"
 #include "deskflow/ClipboardTypes.h"
 #include "deskflow/KeyTypes.h"
 
@@ -49,7 +50,7 @@ public:
 
   void onInfoChanged();
   bool onGrabClipboard(ClipboardID);
-  void onClipboardChanged(ClipboardID, const IClipboard *);
+  void onClipboardChanged(ClipboardID, const std::string &);
 
   //@}
 
@@ -63,6 +64,7 @@ protected:
 
   virtual ConnectionResult parseHandshakeMessage(const uint8_t *code);
   virtual ConnectionResult parseMessage(const uint8_t *code);
+  virtual void forwardMotion(bool relative, int32_t x, int32_t y);
   void keyDown(uint16_t id, uint16_t mask, uint16_t button, const std::string &lang);
   void keyRepeat(uint16_t id, uint16_t mask, uint16_t count, uint16_t button, const std::string &lang);
 
@@ -114,8 +116,13 @@ private:
   Client *m_client = nullptr;
   deskflow::IStream *m_stream = nullptr;
 
+  deskflow::ClipboardFiles m_files;
   uint32_t m_seqNum = 0;
 
+  // 一次网络读取中的短突发逐条转发，长积压仍合并以避免追赶过时轨迹。
+  bool preserveMotion();
+  std::chrono::steady_clock::time_point m_motionStart;
+  unsigned m_motionCount = 0;
   bool m_compressMouse = false;
   bool m_compressMouseRelative = false;
   int32_t m_xMouse = 0;

@@ -7,6 +7,7 @@
  */
 
 #include "platform/MSWindowsComputer.h"
+#include "deskflow/MotionRate.h"
 
 #include "arch/Arch.h"
 #include "arch/win32/ArchMiscWindows.h"
@@ -23,6 +24,8 @@
 #include "deskflow/DisplayException.h"
 #include "deskflow/KeyMap.h"
 #include "platform/MSWindowsClipboard.h"
+#include "platform/MSWindowsFileClipboard.h"
+#include "deskflow/OptionTypes.h"
 #include "platform/MSWindowsDesks.h"
 #include "platform/MSWindowsEventQueueBuffer.h"
 #include "platform/MSWindowsKeyState.h"
@@ -87,6 +90,7 @@ MSWindowsComputer::MSWindowsComputer(bool isPrimary, bool useHooks, IEventQueue 
       m_hasMouse(GetSystemMetrics(SM_MOUSEPRESENT) != 0),
       m_events(events)
 {
+  m_files = std::make_unique<MSWindowsFileClipboard>();
   LOG_DEBUG("settting up %s computer", m_isPrimary ? "primary" : "secondary");
 
   assert(s_windowInstance != nullptr);
@@ -259,7 +263,8 @@ void MSWindowsComputer::enter()
     }
   }
 
-  // now on computer
+  // 不上传本机在后台期间产生的内容。
+  m_capturedSequence = m_clipboardSequenceNumber = GetClipboardSequenceNumber();
   m_isOnComputer = true;
   setupMouseKeys();
 }
@@ -318,8 +323,20 @@ void MSWindowsComputer::leave()
   m_isOnComputer = false;
 }
 
-bool MSWindowsComputer::setClipboard(ClipboardID, const IClipboard *src)
+bool MSWindowsComputer::setClipboard(ClipboardID id, const IClipboard *src)
 {
+  // Windows 只有一个系统剪贴板，不能让第二路 X11 选区覆盖刚收到的文件。
+  if (id != kClipboardClipboard) {
+    return true;
+  }
+  if (src && src->open(0)) {
+    const bool files = src->has(IClipboard::Format::Files);
+    const auto data = files ? src->get(IClipboard::Format::Files) : std::string{};
+    src->close();
+    if (files) {
+      return m_files && m_files->publish(m_window, data);
+    }
+  }
   MSWindowsClipboard dst(m_window);
   if (src != nullptr) {
     // save clipboard data
@@ -337,22 +354,14 @@ bool MSWindowsComputer::setClipboard(ClipboardID, const IClipboard *src)
 
 void MSWindowsComputer::checkClipboards()
 {
-  // if we think we own the clipboard but we don't then somebody
-  // grabbed the clipboard on this computer without us knowing.
-  // tell the server that this computer grabbed the clipboard.
-  //
-  // this works around bugs in the clipboard viewer chain.
-  // sometimes NT will simply never send WM_DRAWCLIPBOARD
-  // messages for no apparent reason and rebooting fixes the
-  // problem.  since we don't want a broken clipboard until the
-  // next reboot we do this double check.  clipboard ownership
-  // won't be reflected on other computers until we leave but at
-  // least the clipboard itself will work.
-  if (m_ownClipboard && !MSWindowsClipboard::isOwnedByDeskflow()) {
-    LOG_DEBUG("clipboard changed: lost ownership and no notification received");
-    m_ownClipboard = false;
-    sendClipboardEvent(EventTypes::ClipboardGrabbed, kClipboardClipboard);
-    sendClipboardEvent(EventTypes::ClipboardGrabbed, kClipboardSelection);
+  // 离开时核对已读取的内容版本，而不是仅检查所有权。连续复制两次时，
+  // 所有者可能不变，且最后一次 WM_CLIPBOARDUPDATE 仍在系统消息队列中。
+  const auto sequence = GetClipboardSequenceNumber();
+  if (sequence && sequence != m_capturedSequence && !MSWindowsClipboard::isOwnedByDeskflow()) {
+    m_clipboardSequenceNumber = sequence;
+    ClipboardInfo info{kClipboardClipboard, m_sequenceNumber};
+    m_events->addEvent(Event(EventTypes::ClipboardGrabbed, getEventTarget(), &info,
+                             Event::EventFlags::DeliverImmediately | Event::EventFlags::DontFreeData));
   }
 }
 
@@ -400,6 +409,11 @@ void MSWindowsComputer::resetOptions()
 
 void MSWindowsComputer::setOptions(const OptionsList &options)
 {
+  for (size_t i = 0; m_files && i + 1 < options.size(); i += 2) {
+    if (options[i] == kOptionClipboardSharingSize) {
+      m_files->setLimitKiB(options[i + 1]);
+    }
+  }
   m_desks->setOptions(options);
 }
 
@@ -418,11 +432,19 @@ void *MSWindowsComputer::getEventTarget() const
   return const_cast<MSWindowsComputer *>(this);
 }
 
-bool MSWindowsComputer::getClipboard(ClipboardID, IClipboard *dst) const
+bool MSWindowsComputer::getClipboard(ClipboardID id, IClipboard *dst) const
 {
+  if (id != kClipboardClipboard || MSWindowsClipboard::isOwnedByDeskflow()) {
+    return false;
+  }
   MSWindowsClipboard src(m_window);
-  Clipboard::copy(dst, &src);
-  return true;
+  const auto sequence = GetClipboardSequenceNumber();
+  const bool ok = IsClipboardFormatAvailable(CF_HDROP) ? m_files && m_files->capture(src, dst)
+                                                       : Clipboard::copy(dst, &src);
+  if (ok) {
+    m_capturedSequence = sequence;
+  }
+  return ok;
 }
 
 void MSWindowsComputer::getShape(int32_t &x, int32_t &y, int32_t &w, int32_t &h) const
@@ -1247,12 +1269,16 @@ bool MSWindowsComputer::onMouseMove(int32_t mx, int32_t my)
     // motion on primary computer
     sendEvent(EventTypes::PrimaryComputerMotionOnPrimary, MotionInfo::alloc(m_xCursor, m_yCursor));
   } else {
-    // the motion is on the secondary computer, so we warp mouse back to
-    // center on the server computer. if we don't do this, then the mouse
-    // will always try to return to the original entry point on the
-    // secondary computer.
-    LOG_VERBOSE("centering cursor on motion: %+d,%+d", m_xCenter, m_yCenter);
-    warpCursorNoFlush(m_xCenter, m_yCenter);
+    // 低级钩子已吞掉转发的移动，系统光标通常仍在中心。直接重置计算基准，
+    // 避免每个采样都重新定位并清空 PRE_WARP 到 POST_WARP 间的真实移动。
+    static thread_local deskflow::MotionRate captured;
+    captured.count("captured");
+    POINT actual{};
+    if (getThisCursorPos(&actual) && actual.x == m_xCenter && actual.y == m_yCenter) {
+      saveMousePosition(m_xCenter, m_yCenter);
+    } else {
+      warpCursorNoFlush(m_xCenter, m_yCenter);
+    }
 
     // examine the motion.  if it's about the distance
     // from the center of the computer to an edge then
@@ -1346,18 +1372,11 @@ bool MSWindowsComputer::onDisplayChange()
 
 void MSWindowsComputer::onClipboardChange()
 {
-  // now notify client that somebody changed the clipboard (unless
-  // we're the owner).
-  if (!MSWindowsClipboard::isOwnedByDeskflow()) {
-    if (m_ownClipboard) {
-      LOG_DEBUG("clipboard changed: lost ownership");
-      m_ownClipboard = false;
-      sendClipboardEvent(EventTypes::ClipboardGrabbed, kClipboardClipboard);
-      sendClipboardEvent(EventTypes::ClipboardGrabbed, kClipboardSelection);
-    }
-  } else if (!m_ownClipboard) {
-    LOG_DEBUG("clipboard changed: %s owned", kAppId);
-    m_ownClipboard = true;
+  // WM_CLIPBOARDUPDATE 已按序列号去重。连续两次本地复制时所有者可能相同，
+  // 每次都要刷新预备内容，同时忽略 Deskflow 写入产生的回调，防止循环同步。
+  m_ownClipboard = MSWindowsClipboard::isOwnedByDeskflow();
+  if (!m_ownClipboard) {
+    sendClipboardEvent(EventTypes::ClipboardGrabbed, kClipboardClipboard);
   }
 }
 

@@ -238,5 +238,8 @@ enum class EventTypes : uint32_t
 
   /// Stop libei
   EISessionClosed,
+
+  // 文件工作线程完成一块读写，交回核心线程更新连接状态。
+  ClipboardFileReady,
 };
 } // namespace deskflow

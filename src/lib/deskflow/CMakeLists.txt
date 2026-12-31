@@ -47,6 +47,8 @@ add_library(${lib_name} STATIC ${PLATFORM_CODE}
   DisplayInvalidException.h
   IApp.h
   IClient.h
+  ClipboardFiles.cpp
+  ClipboardFiles.h
   IClipboard.cpp
   IClipboard.h
   IComputer.h
@@ -63,6 +65,7 @@ add_library(${lib_name} STATIC ${PLATFORM_CODE}
   KeyMap.h
   KeyState.cpp
   KeyState.h
+  MotionRate.h
   MouseTypes.h
   OptionTypes.h
   PacketStreamFilter.cpp

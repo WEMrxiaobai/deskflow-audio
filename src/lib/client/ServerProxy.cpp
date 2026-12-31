@@ -7,6 +7,7 @@
  */
 
 #include "client/ServerProxy.h"
+#include "deskflow/MotionRate.h"
 
 #include "base/IEventQueue.h"
 #include "base/Log.h"
@@ -42,7 +43,17 @@ ServerProxy::ServerProxy(Client *client, deskflow::IStream *stream, IEventQueue 
   m_events->addHandler(EventTypes::StreamInputReady, m_stream->getEventTarget(), [this](const auto &) {
     handleData();
   });
+  m_files.attach(m_events, m_stream, [this](const std::string &ready, uint32_t) {
+    if (m_client->acceptClipboard()) {
+      Clipboard clipboard;
+      clipboard.unmarshall(deskflow::ClipboardFiles::wrap(ready), 0);
+      m_client->setClipboard(kClipboardClipboard, &clipboard);
+    }
+  }, {});
   m_events->addHandler(EventTypes::ClipboardSending, this, [this](const auto &e) {
+    if (!m_client->clipboardEnabled()) {
+      return;
+    }
     ClipboardChunk::send(m_stream, e.getDataObject());
   });
 
@@ -78,6 +89,10 @@ void ServerProxy::setKeepAliveRate(double rate)
 
 void ServerProxy::handleData()
 {
+#if defined(Q_OS_WIN)
+  m_motionStart = std::chrono::steady_clock::now();
+  m_motionCount = 0;
+#endif
   // handle messages until there are no more.  first read message code.
   uint8_t code[4];
   uint32_t n = m_stream->read(code, 4);
@@ -296,6 +311,10 @@ ServerProxy::ConnectionResult ServerProxy::parseMessage(const uint8_t *code)
     infoAcknowledgment();
   }
 
+  else if (memcmp(code, kMsgDFileTransfer, 4) == 0) {
+    m_files.receive();
+  }
+
   else if (memcmp(code, kMsgDClipboard, 4) == 0) {
     setClipboard();
   }
@@ -358,28 +377,66 @@ void ServerProxy::onInfoChanged()
 
 bool ServerProxy::onGrabClipboard(ClipboardID id)
 {
+  if (id == kClipboardClipboard) {
+    m_files.cancel();
+  }
   LOG_VERBOSE("sending clipboard %d changed", id);
   ProtocolUtil::writef(m_stream, kMsgCClipboard, id, m_seqNum);
   return true;
 }
 
-void ServerProxy::onClipboardChanged(ClipboardID id, const IClipboard *clipboard)
+void ServerProxy::onClipboardChanged(ClipboardID id, const std::string &data)
 {
-  std::string data = IClipboard::marshall(clipboard);
+  if (id == kClipboardClipboard) {
+    m_files.advertise(deskflow::ClipboardFiles::manifest(data));
+  }
   LOG_DEBUG("sending clipboard %d seqnum=%d", id, m_seqNum);
 
   StreamChunker::sendClipboard(data, data.size(), id, m_seqNum, m_events, this);
+}
+
+bool ServerProxy::preserveMotion()
+{
+  static thread_local deskflow::MotionRate received;
+  received.count("received");
+#ifdef Q_OS_WIN
+  // 短突发保证逐条注入。处理仍快时最多保留 64 条，过载后每毫秒至少刷新一次，
+  // 防止持续有数据时一直等到队列完全排空才移动光标。
+  const auto now = std::chrono::steady_clock::now();
+  const auto elapsed = now - m_motionStart;
+  if (++m_motionCount <= 16 || (m_motionCount <= 64 && elapsed < std::chrono::milliseconds(1))) {
+    return true;
+  }
+  if (elapsed >= std::chrono::milliseconds(1)) {
+    flushCompressedMouse();
+    m_motionStart = now;
+    // 同一轮读取已经超时，仅刷新最新合并坐标，直到下一次读取再恢复短突发额度。
+    m_motionCount = 64;
+  }
+#endif
+  return false;
+}
+
+void ServerProxy::forwardMotion(bool relative, int32_t x, int32_t y)
+{
+  static thread_local deskflow::MotionRate forwarded;
+  forwarded.count("forwarded");
+  if (relative) {
+    m_client->mouseRelativeMove(x, y);
+  } else {
+    m_client->mouseMove(x, y);
+  }
 }
 
 void ServerProxy::flushCompressedMouse()
 {
   if (m_compressMouse) {
     m_compressMouse = false;
-    m_client->mouseMove(m_xMouse, m_yMouse);
+    forwardMotion(false, m_xMouse, m_yMouse);
   }
   if (m_compressMouseRelative) {
     m_compressMouseRelative = false;
-    m_client->mouseRelativeMove(m_dxMouse, m_dyMouse);
+    forwardMotion(true, m_dxMouse, m_dyMouse);
     m_dxMouse = 0;
     m_dyMouse = 0;
   }
@@ -526,6 +583,7 @@ void ServerProxy::leave()
   flushCompressedMouse();
 
   // forward
+  m_files.cancel();
   m_client->leave();
 }
 
@@ -545,7 +603,12 @@ void ServerProxy::setClipboard()
   } else if (r == TransferState::Finished) {
     LOG_DEBUG("received clipboard %d size=%zu", id, m_clipboardDataCached.size());
 
-    // forward
+    // 非活动设备不落盘。清单只触发分块请求，完整收到后才发布文件。
+    if (!m_client->acceptClipboard() ||
+        (id == kClipboardClipboard && m_files.begin(m_stream, deskflow::ClipboardFiles::manifest(m_clipboardDataCached), seq))) {
+      m_clipboardDataCached.clear();
+      return;
+    }
     Clipboard clipboard;
     clipboard.unmarshall(m_clipboardDataCached, 0);
     m_client->setClipboard(id, &clipboard);
@@ -660,6 +723,11 @@ void ServerProxy::mouseMove()
   // note if we should ignore the move
   ignore = m_ignoreMouse;
 
+  if (!ignore && preserveMotion()) {
+    forwardMotion(false, x, y);
+    return;
+  }
+
   // compress mouse motion events if more input follows
   if (!ignore && !m_compressMouse && m_stream->isReady()) {
     m_compressMouse = true;
@@ -678,7 +746,7 @@ void ServerProxy::mouseMove()
 
   // forward
   if (!ignore) {
-    m_client->mouseMove(x, y);
+    forwardMotion(false, x, y);
   }
 }
 
@@ -692,6 +760,11 @@ void ServerProxy::mouseRelativeMove()
 
   // note if we should ignore the move
   ignore = m_ignoreMouse;
+
+  if (!ignore && preserveMotion()) {
+    forwardMotion(true, dx, dy);
+    return;
+  }
 
   // compress mouse motion events if more input follows
   if (!ignore && !m_compressMouseRelative && m_stream->isReady()) {
@@ -708,7 +781,7 @@ void ServerProxy::mouseRelativeMove()
 
   // forward
   if (!ignore) {
-    m_client->mouseRelativeMove(dx, dy);
+    forwardMotion(true, dx, dy);
   }
 }
 
@@ -769,6 +842,10 @@ void ServerProxy::setOptions()
 
   // forward
   m_client->setOptions(options);
+  if (!m_client->clipboardEnabled()) {
+    m_files.cancel();
+    // 旧的剪贴板分片仍须按协议读完，不能中途清空组包状态导致连接被断开。
+  }
 
   // update modifier table
   for (uint32_t i = 0, n = (uint32_t)options.size(); i < n; i += 2) {

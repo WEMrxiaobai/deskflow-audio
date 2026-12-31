@@ -21,7 +21,15 @@ ClientProxy1_6::ClientProxy1_6(const std::string &name, deskflow::IStream *strea
     : ClientProxy1_5(name, stream, server, events),
       m_events(events)
 {
+  m_files.attach(events, getStream(), [this](const std::string &ready, uint32_t seq) {
+    if (m_server->acceptClipboard(this, kClipboardClipboard, seq)) {
+      finishClipboard(kClipboardClipboard, seq, deskflow::ClipboardFiles::wrap(ready));
+    }
+  }, [this] { setClipboardDirty(kClipboardClipboard, true); });
   m_events->addHandler(EventTypes::ClipboardSending, this, [this](const auto &e) {
+    if (!m_server->clipboardEnabled()) {
+      return;
+    }
     ClipboardChunk::send(getStream(), e.getDataObject());
   });
 }
@@ -33,19 +41,38 @@ ClientProxy1_6::~ClientProxy1_6()
 
 void ClientProxy1_6::setClipboard(ClipboardID id, const IClipboard *clipboard)
 {
-  // ignore if this clipboard is already clean
-  if (m_clipboard[id].m_dirty) {
-    // this clipboard is now clean
-    m_clipboard[id].m_dirty = false;
-    Clipboard::copy(&m_clipboard[id].m_clipboard, clipboard);
+  deliverClipboard(id, clipboard, IClipboard::marshall(clipboard));
+}
 
-    std::string data = m_clipboard[id].m_clipboard.marshall();
-
-    size_t size = data.size();
-    LOG_DEBUG("sending clipboard %d to \"%s\"", id, getName().c_str());
-
-    StreamChunker::sendClipboard(data, size, id, 0, m_events, this);
+void ClientProxy1_6::deliverClipboard(ClipboardID id, const IClipboard *, const std::string &data)
+{
+  if (!m_clipboard[id].m_dirty) {
+    return;
   }
+  m_clipboard[id].m_dirty = false;
+  if (id == kClipboardClipboard) {
+    m_files.advertise(deskflow::ClipboardFiles::manifest(data));
+  }
+  StreamChunker::sendClipboard(data, data.size(), id, 0, m_events, this);
+}
+
+bool ClientProxy1_6::parseMessage(const uint8_t *code)
+{
+  if (memcmp(code, kMsgDFileTransfer, 4) != 0) {
+    return ClientProxy1_5::parseMessage(code);
+  }
+  m_files.receive();
+  return true;
+}
+
+void ClientProxy1_6::finishClipboard(ClipboardID id, uint32_t seq, const std::string &data)
+{
+  m_clipboard[id].m_clipboard.unmarshall(data, 0);
+  m_clipboard[id].m_sequenceNumber = seq;
+  auto *info = new ClipboardInfo;
+  info->m_id = id;
+  info->m_sequenceNumber = seq;
+  m_events->addEvent(Event(EventTypes::ClipboardChanged, getEventTarget(), info, Event::EventFlags::DeliverImmediately));
 }
 
 bool ClientProxy1_6::recvClipboard()
@@ -66,17 +93,13 @@ bool ClientProxy1_6::recvClipboard()
         (CLOG_DEBUG "received client \"%s\" clipboard %d seqnum=%d, size=%zu", getName().c_str(), id, seq,
          m_clipboardDataCached.size())
     );
-    // save clipboard
-    m_clipboard[id].m_clipboard.unmarshall(m_clipboardDataCached, 0);
-    m_clipboard[id].m_sequenceNumber = seq;
+    if (m_server->acceptClipboard(this, id, seq) &&
+        (id != kClipboardClipboard ||
+         !m_files.begin(getStream(), deskflow::ClipboardFiles::manifest(m_clipboardDataCached), seq))) {
+      finishClipboard(id, seq, m_clipboardDataCached);
+    }
     m_clipboardDataCached.clear();
     m_clipboardDataCached.shrink_to_fit();
-
-    // notify
-    auto *info = new ClipboardInfo;
-    info->m_id = id;
-    info->m_sequenceNumber = seq;
-    m_events->addEvent(Event(EventTypes::ClipboardChanged, getEventTarget(), info));
   } else if (r == TransferState::Error) {
     return false;
   }

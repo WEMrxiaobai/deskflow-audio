@@ -162,6 +162,8 @@ public:
     return m_resolvedAddressesCount;
   }
   size_t getMaximumClipboardReceiveSizeBytes() const;
+  bool clipboardEnabled() const { return m_enableClipboard && m_maximumClipboardSize > 0; }
+  bool acceptClipboard() const { return clipboardEnabled() && m_active; }
 
   //@}
 
@@ -192,7 +194,7 @@ public:
 
 private:
   void saveRelativeRestorePosition();
-  void sendClipboard(ClipboardID);
+  void sendClipboard(ClipboardID, bool prepareOnly = false);
   void sendEvent(deskflow::EventTypes);
   void sendConnectionFailedEvent(const char *msg);
   void setupConnecting();

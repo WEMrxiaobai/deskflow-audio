@@ -13,6 +13,7 @@
 #include "mt/CondVar.h"
 #include "mt/Mutex.h"
 
+#include <atomic>
 #include <map>
 #include <string>
 
@@ -181,6 +182,7 @@ private:
   public:
     std::wstring m_name;
     Thread *m_thread;
+    std::atomic<unsigned> m_pendingMoves{0};
     DWORD m_threadID;
     DWORD m_targetID;
     HDESK m_desk;

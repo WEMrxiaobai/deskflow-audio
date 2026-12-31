@@ -199,6 +199,8 @@ public:
   void getClients(std::vector<std::string> &list) const;
   void sendConnectedClientsIpc() const;
   size_t getMaximumClipboardSizeBytes() const;
+  bool clipboardEnabled() const { return m_enableClipboard && m_maximumClipboardSize > 0; }
+  bool acceptClipboard(const BaseClientProxy *sender, ClipboardID id, uint32_t seq) const;
 
   //@}
 

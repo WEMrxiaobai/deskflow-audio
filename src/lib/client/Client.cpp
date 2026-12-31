@@ -233,9 +233,9 @@ bool Client::leave()
   if (m_relativeMouseMoves) {
     saveRelativeRestorePosition();
   }
-  m_active = false;
-
+  // Windows 在 leave 内同步补发尚未处理的剪贴板变更，此时仍属于来源设备。
   m_computer->leave();
+  m_active = false;
 
   if (m_enableClipboard) {
     // send clipboards that we own and that have changed
@@ -251,6 +251,7 @@ bool Client::leave()
 
 void Client::setClipboard(ClipboardID id, const IClipboard *clipboard)
 {
+  m_dataClipboard[id].clear();
   m_computer->setClipboard(id, clipboard);
   m_ownClipboard[id] = false;
   m_sentClipboard[id] = false;
@@ -358,6 +359,13 @@ void Client::setOptions(const OptionsList &options)
     LOG_INFO("clipboard sharing is disabled because the server set the maximum clipboard size to 0");
   }
 
+  if (!m_enableClipboard) {
+    for (ClipboardID id = 0; id < kClipboardEnd; ++id) {
+      m_ownClipboard[id] = m_sentClipboard[id] = false;
+      m_dataClipboard[id].clear();
+      m_timeClipboard[id] = 0;
+    }
+  }
   m_computer->setOptions(options);
 }
 
@@ -373,8 +381,19 @@ std::string Client::getName() const
   return m_name;
 }
 
-void Client::sendClipboard(ClipboardID id)
+void Client::sendClipboard(ClipboardID id, bool prepareOnly)
 {
+#if defined(_WIN32)
+  // 复制时只在本机准备快照，收到离开消息后再向中继发送，缩短切屏关键路径。
+  if (!prepareOnly && !m_dataClipboard[id].empty()) {
+    if (m_dataClipboard[id].size() <= getMaximumClipboardReceiveSizeBytes()) {
+      m_server->onClipboardChanged(id, m_dataClipboard[id]);
+    }
+    m_dataClipboard[id].clear();
+    m_ownClipboard[id] = false;
+    return;
+  }
+#endif
   // note -- m_mutex must be locked on entry
   assert(m_computer != nullptr);
   assert(m_server != nullptr);
@@ -387,13 +406,15 @@ void Client::sendClipboard(ClipboardID id)
   if (clipboard.open(m_timeClipboard[id])) {
     clipboard.close();
   }
-  m_computer->getClipboard(id, &clipboard);
+  if (!m_computer->getClipboard(id, &clipboard)) {
+    return;
+  }
 
   // check time
   if (m_timeClipboard[id] == 0 || clipboard.getTime() != m_timeClipboard[id]) {
     // marshall the data
     std::string data = clipboard.marshall();
-    if (data.size() >= m_maximumClipboardSize * 1024) {
+    if (data.size() > m_maximumClipboardSize * 1024) {
       LOG_WARN("not sending clipboard data, exceeds limit: %zu KB", m_maximumClipboardSize);
       return;
     }
@@ -402,9 +423,15 @@ void Client::sendClipboard(ClipboardID id)
     m_timeClipboard[id] = clipboard.getTime();
     // save and send data if different or not yet sent
     if (!m_sentClipboard[id] || data != m_dataClipboard[id]) {
-      m_sentClipboard[id] = true;
-      m_dataClipboard[id] = data;
-      m_server->onClipboardChanged(id, &clipboard);
+      m_sentClipboard[id] = !prepareOnly;
+      m_dataClipboard[id] = std::move(data);
+      if (!prepareOnly) {
+        m_server->onClipboardChanged(id, m_dataClipboard[id]);
+#if defined(_WIN32)
+        m_dataClipboard[id].clear();
+        m_ownClipboard[id] = false;
+#endif
+      }
     }
   }
 }
@@ -577,6 +604,7 @@ void Client::handleConnected()
     m_ownClipboard[id] = false;
     m_sentClipboard[id] = false;
     m_timeClipboard[id] = 0;
+    m_dataClipboard[id].clear();
   }
 }
 
@@ -649,6 +677,12 @@ void Client::handleClipboardGrabbed(const Event &event)
 
   const auto *info = static_cast<const IComputer::ClipboardInfo *>(event.getData());
 
+#if defined(_WIN32)
+  if (!m_active) {
+    return;
+  }
+  m_dataClipboard[info->m_id].clear();
+#endif
   // grab ownership
   m_server->onGrabClipboard(info->m_id);
 
@@ -657,11 +691,15 @@ void Client::handleClipboardGrabbed(const Event &event)
   m_sentClipboard[info->m_id] = false;
   m_timeClipboard[info->m_id] = 0;
 
+#if defined(_WIN32)
+  sendClipboard(info->m_id, true);
+#else
   // if we're not the active computer then send the clipboard now,
   // otherwise we'll wait until we leave.
   if (!m_active) {
     sendClipboard(info->m_id);
   }
+#endif
 }
 
 void Client::handleHello()

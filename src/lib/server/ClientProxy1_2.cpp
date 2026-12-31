@@ -6,6 +6,7 @@
  */
 
 #include "server/ClientProxy1_2.h"
+#include "deskflow/MotionRate.h"
 
 #include "base/Log.h"
 #include "deskflow/ProtocolUtil.h"
@@ -24,4 +25,6 @@ void ClientProxy1_2::mouseRelativeMove(int32_t xRel, int32_t yRel)
 {
   LOG_VERBOSE("send mouse relative move to \"%s\" %d,%d", getName().c_str(), xRel, yRel);
   ProtocolUtil::writef(getStream(), kMsgDMouseRelMove, xRel, yRel);
+  static thread_local deskflow::MotionRate sent;
+  sent.count("sent");
 }

@@ -7,6 +7,7 @@
  */
 
 #include "server/ClientProxy1_0.h"
+#include "deskflow/MotionRate.h"
 
 #include "base/IEventQueue.h"
 #include "base/Log.h"
@@ -293,6 +294,8 @@ void ClientProxy1_0::mouseMove(int32_t xAbs, int32_t yAbs)
 {
   LOG_VERBOSE("send mouse move to \"%s\" %d,%d", getName().c_str(), xAbs, yAbs);
   ProtocolUtil::writef(getStream(), kMsgDMouseMove, xAbs, yAbs);
+  static thread_local deskflow::MotionRate sent;
+  sent.count("sent");
 }
 
 void ClientProxy1_0::mouseRelativeMove(int32_t, int32_t)
@@ -436,7 +439,8 @@ bool ClientProxy1_0::recvGrabClipboard()
   auto *info = new ClipboardInfo;
   info->m_id = id;
   info->m_sequenceNumber = seqNum;
-  m_events->addEvent(Event(EventTypes::ClipboardGrabbed, getEventTarget(), info));
+  // 抢占和数据可能在同一次 socket 读取中到达；解析下一包前先确定所有者。
+  m_events->addEvent(Event(EventTypes::ClipboardGrabbed, getEventTarget(), info, Event::EventFlags::DeliverImmediately));
 
   return true;
 }
